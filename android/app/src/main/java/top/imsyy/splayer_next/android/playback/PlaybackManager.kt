@@ -196,6 +196,10 @@ class PlaybackManager private constructor(
 
   @Volatile
   private var controllerEnabled = true
+  @Volatile
+  private var carBluetoothLyricsEnabled = false
+  @Volatile
+  private var carBluetoothLyricLine = ""
 
   @Volatile
   private var desktopLyricButtonEnabled = false
@@ -955,17 +959,40 @@ class PlaybackManager private constructor(
   fun updateNotificationPrefs(
     controllerEnabledState: Boolean,
     desktopLyricButtonEnabledState: Boolean,
-  ) = onPlaybackThread { updateNotificationPrefsInternal(controllerEnabledState, desktopLyricButtonEnabledState) }
+    carBluetoothLyricsEnabledState: Boolean = false,
+  ) = onPlaybackThread {
+    updateNotificationPrefsInternal(
+      controllerEnabledState,
+      desktopLyricButtonEnabledState,
+      carBluetoothLyricsEnabledState,
+    )
+  }
 
   @Synchronized
   private fun updateNotificationPrefsInternal(
     controllerEnabledState: Boolean,
     desktopLyricButtonEnabledState: Boolean,
+    carBluetoothLyricsEnabledState: Boolean,
   ) {
     controllerEnabled = controllerEnabledState
     desktopLyricButtonEnabled = desktopLyricButtonEnabledState
+    carBluetoothLyricsEnabled = carBluetoothLyricsEnabledState
     updateMediaSessionButtons()
+    refreshCurrentMediaItemMetadata()
     updateNotification()
+  }
+
+  fun updateCarBluetoothLyric(enabled: Boolean, line: String) = onPlaybackThread {
+    updateCarBluetoothLyricInternal(enabled, line)
+  }
+
+  @Synchronized
+  private fun updateCarBluetoothLyricInternal(enabled: Boolean, line: String) {
+    val normalized = if (enabled) line.trim() else ""
+    if (carBluetoothLyricsEnabled == enabled && carBluetoothLyricLine == normalized) return
+    carBluetoothLyricsEnabled = enabled
+    carBluetoothLyricLine = normalized
+    refreshCurrentMediaItemMetadata()
   }
 
   fun setAllowMixWithOthers(allow: Boolean) = onPlaybackThread { setAllowMixWithOthersInternal(allow) }
@@ -1065,6 +1092,7 @@ class PlaybackManager private constructor(
     remoteAnchorNano = System.nanoTime()
     mainLyricClockListener?.invoke()
     updateRemoteWakeLock()
+    refreshCurrentMediaItemMetadata()
     updateNotification()
   }
 
@@ -1444,6 +1472,7 @@ class PlaybackManager private constructor(
               emitCustomAction("trackPlayed", pendingSongId, null, null, null, true, null)
             }
           }
+          refreshCurrentMediaItemMetadata()
           updateNotification()
           emitPlaybackState(true)
         }
@@ -1650,9 +1679,17 @@ class PlaybackManager private constructor(
     }
   }
 
+  private fun effectiveMediaTitle(metadata: TrackMetadata): String {
+    if (!carBluetoothLyricsEnabled || carBluetoothLyricLine.isEmpty() || !isEffectivelyPlaying()) {
+      return metadata.title
+    }
+    return carBluetoothLyricLine
+  }
+
   private fun buildMediaMetadata(metadata: TrackMetadata): MediaMetadata {
     val builder = MediaMetadata.Builder()
-    if (metadata.title.isNotEmpty()) builder.setTitle(metadata.title)
+    val title = effectiveMediaTitle(metadata)
+    if (title.isNotEmpty()) builder.setTitle(title)
     if (metadata.artist.isNotEmpty()) builder.setArtist(metadata.artist)
     if (metadata.album.isNotEmpty()) builder.setAlbumTitle(metadata.album)
 
@@ -1675,6 +1712,7 @@ class PlaybackManager private constructor(
   private fun refreshCurrentMediaItemMetadata() {
     val p = player ?: return
     val current = p.currentMediaItem ?: return
+    if (current.mediaMetadata.title?.toString().orEmpty() == effectiveMediaTitle(currentMetadata)) return
     try {
       val updated = current.buildUpon().setMediaMetadata(buildMediaMetadata(currentMetadata)).build()
       val index = p.currentMediaItemIndex
@@ -2525,7 +2563,7 @@ class PlaybackManager private constructor(
         .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
         .setPriority(NotificationCompat.PRIORITY_LOW)
         .setOngoing(isEffectivelyPlaying() || isEffectivelyBuffering())
-        .setContentTitle(safeText(currentMetadata.title, appContext.getString(R.string.app_name)))
+        .setContentTitle(safeText(effectiveMediaTitle(currentMetadata), appContext.getString(R.string.app_name)))
         .setContentText(safeText(currentMetadata.artist, ""))
         .setLargeIcon(coverBitmap)
 
