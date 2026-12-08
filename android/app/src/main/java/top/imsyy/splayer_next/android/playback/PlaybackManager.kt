@@ -993,6 +993,7 @@ class PlaybackManager private constructor(
     carBluetoothLyricsEnabled = enabled
     carBluetoothLyricLine = normalized
     refreshCurrentMediaItemMetadata()
+    updateMediaSessionButtons()
   }
 
   fun setAllowMixWithOthers(allow: Boolean) = onPlaybackThread { setAllowMixWithOthersInternal(allow) }
@@ -1473,6 +1474,7 @@ class PlaybackManager private constructor(
             }
           }
           refreshCurrentMediaItemMetadata()
+          updateMediaSessionButtons()
           updateNotification()
           emitPlaybackState(true)
         }
@@ -1525,9 +1527,10 @@ class PlaybackManager private constructor(
             .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
             .add(Player.COMMAND_SEEK_TO_PREVIOUS)
             .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+            .removeIf(Player.COMMAND_GET_TIMELINE, shouldSuppressCarQueueIndex())
             .build()
 
-        override fun isCommandAvailable(command: Int): Boolean = availableCommands.contains(command)
+        override fun isCommandAvailable(command: Int): Boolean = getAvailableCommands().contains(command)
 
         override fun seekToPrevious() {
           handleSessionAction(PlaybackConstants.ACTION_PREVIOUS)
@@ -1679,10 +1682,22 @@ class PlaybackManager private constructor(
     }
   }
 
+  /**
+   * 车载蓝牙歌词：播放中且歌词行非空时抑制队列当前项索引。
+   *
+   * AOSP `MediaPlayerWrapper.isMetadataSynced()` 要求队列当前项 title/artist
+   * 与会话 metadata 完全一致才放行更新，否则只调度 2s 兜底超时；播放中进度
+   * 高频刷新会不断重置该超时，歌词 metadata 永远到不了车机。歌词行与静态
+   * 队列项必然不一致，故通过 sessionPlayer 移除 COMMAND_GET_TIMELINE，使
+   * Media3 legacy 桥接层发布 activeQueueItemId=-1（`queueIndex=null`），
+   * AOSP 该场景下直接放行。暂停时恢复真实索引与真实歌名，两个稳态都满足
+   * 一致性检查（对齐 FeiNiuMusic PR #110）。
+   */
+  private fun shouldSuppressCarQueueIndex(): Boolean =
+    carBluetoothLyricsEnabled && carBluetoothLyricLine.isNotEmpty() && isEffectivelyPlaying()
+
   private fun effectiveMediaTitle(metadata: TrackMetadata): String {
-    if (!carBluetoothLyricsEnabled || carBluetoothLyricLine.isEmpty() || !isEffectivelyPlaying()) {
-      return metadata.title
-    }
+    if (!shouldSuppressCarQueueIndex()) return metadata.title
     return carBluetoothLyricLine
   }
 
