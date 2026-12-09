@@ -4,15 +4,20 @@ process.env["SP_API_PORT"] = process.env["SP_API_PORT"] || "13233";
 process.env["SP_API_HOST"] = process.env["SP_API_HOST"] || "127.0.0.1";
 process.env["SP_EMBEDDED"] = "1";
 
-// nodejs-mobile 的 getaddrinfo 在部分 Android 设备/ROM 上无法读取系统 DNS 配置，
-// 导致 ENOTFOUND 错误。用公共 DNS 绕过系统 DNS 解析，覆盖所有外部网络请求。
-// dns.setServers 只影响 dns.resolve4/6；http/https 模块内部走 dns.lookup，
-// 所以还需要替换 lookup 让它走 dns.resolve4 而非系统 getaddrinfo。
+// nodejs-mobile 的 getaddrinfo 在部分 Android 设备/ROM 上读不到系统 DNS，导致 ENOTFOUND。
+// 保留系统解析优先、失败再用公共 DNS 兜底；回环地址必须交给系统解析，
+// 否则透明代理会把 127.0.0.1 解成 fake-ip，导致 13233 绑定失败。
 const dns = require("dns");
 if (!process.env["SP_DNS_SERVERS"]) {
   dns.setServers(["223.5.5.5", "8.8.8.8"]);
 
   const originalLookup = dns.lookup;
+  const isLoopbackHost = (hostname: string): boolean =>
+    hostname === "localhost" ||
+    hostname === "127.0.0.1" ||
+    hostname === "::1" ||
+    hostname.endsWith(".localhost");
+
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   dns.lookup = (hostname: string, options: any, callback: any) => {
     if (typeof options === "function") {
@@ -22,17 +27,22 @@ if (!process.env["SP_DNS_SERVERS"]) {
       // dns.lookup(hostname, family, callback) 签名归一化
       options = { family: options };
     }
-    // IPv6-only 或 all: true 模式回退到原始 getaddrinfo
-    if (options?.family === 6 || options?.all) {
+    if (options?.family === 6 || options?.all || isLoopbackHost(hostname)) {
       originalLookup(hostname, options, callback);
       return;
     }
-    dns.resolve4(hostname, (err, addresses) => {
-      if (!err && addresses.length) {
-        callback(null, addresses[0], 4);
+    originalLookup(hostname, options, (error: Error | null, address: string, family: number) => {
+      if (!error) {
+        callback(null, address, family);
         return;
       }
-      originalLookup(hostname, options, callback);
+      dns.resolve4(hostname, (resolveError: Error | null, addresses: string[]) => {
+        if (!resolveError && addresses.length) {
+          callback(null, addresses[0], 4);
+          return;
+        }
+        callback(error, address, family);
+      });
     });
   };
 }
