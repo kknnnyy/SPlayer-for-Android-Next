@@ -1783,7 +1783,6 @@ class PlaybackManager private constructor(
   private fun refreshCurrentMediaItemMetadata() {
     val p = player ?: return
     val current = p.currentMediaItem ?: return
-    if (current.mediaMetadata.title?.toString().orEmpty() == effectiveMediaTitle(currentMetadata)) return
     try {
       val updated = current.buildUpon().setMediaMetadata(buildMediaMetadata(currentMetadata)).build()
       val index = p.currentMediaItemIndex
