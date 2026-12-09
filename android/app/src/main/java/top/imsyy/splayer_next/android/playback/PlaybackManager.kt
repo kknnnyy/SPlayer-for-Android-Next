@@ -201,6 +201,12 @@ class PlaybackManager private constructor(
   @Volatile
   private var carBluetoothLyricLine = ""
 
+  /** 车机歌词时间轴：WebView 锁屏冻结时原生按 ExoPlayer 位置自行推进当前行 */
+  private data class CarLyricLine(val startMs: Long, val text: String)
+
+  private var carBluetoothLyricLines: List<CarLyricLine> = emptyList()
+  private var carBluetoothLyricIndex = -1
+
   @Volatile
   private var desktopLyricButtonEnabled = false
 
@@ -440,6 +446,7 @@ class PlaybackManager private constructor(
         val p = player
         if (p != null && p.isPlaying) {
           emitProgressChanged()
+          refreshCarBluetoothLyric()
         }
         if (p != null && p.currentMediaItem != null) {
           playbackHandler.postDelayed(this, 250L)
@@ -887,7 +894,15 @@ class PlaybackManager private constructor(
 
   @Synchronized
   private fun updateMetadataInternal(metadata: TrackMetadata?) {
-    currentMetadata = metadata ?: TrackMetadata()
+    val next = metadata ?: TrackMetadata()
+    val identity = "${next.songId}|${next.title}|${next.artist}"
+    if (identity != "${currentMetadata.songId}|${currentMetadata.title}|${currentMetadata.artist}") {
+      // 前端先推元数据、后走原生切歌，这段窗口不能让上一首歌词行配到新曲目上
+      carBluetoothLyricLines = emptyList()
+      carBluetoothLyricIndex = -1
+      carBluetoothLyricLine = ""
+    }
+    currentMetadata = next
     loadCoverBitmapAsync(currentMetadata.coverUrl)
     refreshCurrentMediaItemMetadata()
     updateMediaSessionButtons()
@@ -994,6 +1009,47 @@ class PlaybackManager private constructor(
     carBluetoothLyricLine = normalized
     refreshCurrentMediaItemMetadata()
     updateMediaSessionButtons()
+  }
+
+  /**
+   * 锁屏时 WebView 歌词时钟被冻结，原生按播放位置自行推进车机歌词行。
+   * 时间轴来自灵动岛已推送的同一份歌词 JSON，无需新增前端桥接。
+   */
+  @Synchronized
+  private fun refreshCarBluetoothLyric() {
+    if (!carBluetoothLyricsEnabled) return
+    if (carBluetoothLyricLines.isEmpty()) return
+    val positionMs = getLyricPositionMs()
+    var nextIndex = -1
+    for (i in carBluetoothLyricLines.indices) {
+      if (carBluetoothLyricLines[i].startMs <= positionMs) nextIndex = i else break
+    }
+    if (nextIndex < 0 || nextIndex == carBluetoothLyricIndex) return
+    carBluetoothLyricIndex = nextIndex
+    carBluetoothLyricLine = carBluetoothLyricLines[nextIndex].text
+    refreshCurrentMediaItemMetadata()
+    updateMediaSessionButtons()
+  }
+
+  private fun parseCarBluetoothLyricLines(json: String?): List<CarLyricLine> {
+    if (json.isNullOrEmpty() || json == "[]") return emptyList()
+    val lines = ArrayList<CarLyricLine>()
+    try {
+      val array = org.json.JSONArray(json)
+      for (i in 0 until array.length()) {
+        val item = array.getJSONObject(i)
+        val words = item.optJSONArray("words") ?: continue
+        val text = StringBuilder()
+        for (j in 0 until words.length()) {
+          text.append(words.getJSONObject(j).optString("word", ""))
+        }
+        val value = text.toString().trim()
+        if (value.isNotEmpty()) lines.add(CarLyricLine(item.optLong("startTime", 0L), value))
+      }
+    } catch (e: Exception) {
+      Log.w(TAG, "parse car bluetooth lyric failed", e)
+    }
+    return lines
   }
 
   fun setAllowMixWithOthers(allow: Boolean) = onPlaybackThread { setAllowMixWithOthersInternal(allow) }
@@ -1932,6 +1988,10 @@ class PlaybackManager private constructor(
     urlExpireRetriedSongId = 0L
     // 正常切曲自带 trackChanged 记录，旧曲的预载待记标记作废
     pendingHistorySongId = 0L
+    // WebView 冻结时切歌由原生完成，上一首歌词行/时间轴立即作废
+    carBluetoothLyricLines = emptyList()
+    carBluetoothLyricIndex = -1
+    carBluetoothLyricLine = ""
 
     val metadata = trackToMetadata(track)
     startTrackFromState(track.url, metadata, track.liked, true)
@@ -3267,6 +3327,9 @@ class PlaybackManager private constructor(
   ) {
     bufferedLrcJson = lrcJson
     bufferedYrcJson = yrcJson
+    val activeJson = if (yrcJson.isNullOrEmpty() || yrcJson == "[]") lrcJson else yrcJson
+    carBluetoothLyricLines = parseCarBluetoothLyricLines(activeJson)
+    carBluetoothLyricIndex = -1
     dynamicIslandService?.pushLyrics(lrcJson, yrcJson)
   }
 
